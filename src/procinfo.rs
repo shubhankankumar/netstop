@@ -128,8 +128,10 @@ fn service_pids() -> HashMap<u32, Vec<String>> {
     out
 }
 
-/// The exe's "File description" from its version resource, e.g. "Antimalware Service Executable".
-pub fn file_description(path: &str) -> Option<String> {
+/// The exe's "File description" through Windows' own API, which opens the file by name. Kept only
+/// to check `description_from` against it.
+#[cfg(test)]
+fn file_description(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     let wpath = crate::winutil::wide(path);
     unsafe {
@@ -157,12 +159,179 @@ pub fn file_description(path: &str) -> Option<String> {
     }
 }
 
+/// The exe's "File description" (e.g. "Antimalware Service Executable"), read from an already open
+/// file: the PE resource table leads to the version resource, which is then walked for the
+/// description. The file is a user's, so every offset and length is checked; nothing here can
+/// panic or read outside what was read in.
+fn description_from(f: &std::fs::File) -> Option<String> {
+    use std::os::windows::fs::FileExt;
+    let at = |off: u64, len: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; len];
+        let mut n = 0;
+        while n < len {
+            let r = f.seek_read(&mut b[n..], off.checked_add(n as u64)?).ok()?;
+            if r == 0 {
+                return None;
+            }
+            n += r;
+        }
+        Some(b)
+    };
+    let u16_at = |o: u64| at(o, 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: u64| at(o, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if at(0, 2)? != b"MZ" {
+        return None;
+    }
+    let pe = u64::from(u32_at(0x3c)?);
+    if at(pe, 4)? != b"PE\0\0" {
+        return None;
+    }
+    let sections = u64::from(u16_at(pe + 6)?).min(96);
+    let opt = pe + 24;
+    let dirs = opt + if u16_at(opt)? == 0x20b { 112 } else { 96 }; // PE32+ / PE32 data directories
+    let rsrc = u32_at(dirs + 2 * 8)?; // entry 2: resources
+    let table = opt + u64::from(u16_at(pe + 20)?);
+    // A resource address (RVA) to its offset in the file, through the section table.
+    let file_off = |rva: u32| -> Option<u64> {
+        (0..sections).find_map(|i| {
+            let s = table + i * 40;
+            let (va, size, raw) = (u32_at(s + 12)?, u32_at(s + 8)?.max(u32_at(s + 16)?), u32_at(s + 20)?);
+            (rva >= va && rva - va < size).then(|| u64::from(raw) + u64::from(rva - va))
+        })
+    };
+    let root = file_off(rsrc)?;
+    // Resource directory: 16-byte header (named count at 12, id count at 14), then 8-byte entries of
+    // (id, offset from root; high bit = another directory).
+    let entry = |dir: u64, id: Option<u32>| -> Option<u32> {
+        let n = (u64::from(u16_at(dir + 12)?) + u64::from(u16_at(dir + 14)?)).min(4096);
+        (0..n).find_map(|i| {
+            let e = dir + 16 + i * 8;
+            (id.is_none_or(|id| u32_at(e) == Some(id))).then(|| u32_at(e + 4)).flatten()
+        })
+    };
+    let sub = |off: u32| (off & 0x8000_0000 != 0).then(|| root + u64::from(off & 0x7fff_ffff));
+    let names = sub(entry(root, Some(16))?)?; // RT_VERSION
+    let langs = sub(entry(names, None)?)?;
+    let leaf = entry(langs, None)?;
+    if leaf & 0x8000_0000 != 0 {
+        return None;
+    }
+    let data = root + u64::from(leaf);
+    let len = u32_at(data + 4)? as usize;
+    if len > 1 << 20 {
+        return None;
+    }
+    let ver = at(file_off(u32_at(data)?)?, len)?;
+    version_description(&ver)
+}
+
+/// One node of a VS_VERSIONINFO tree at `off`: its key, value bytes and where its children lie.
+fn ver_node(d: &[u8], off: usize) -> Option<(String, &[u8], std::ops::Range<usize>)> {
+    let word = |o: usize| d.get(o..o.checked_add(2)?).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    let (len, vlen, text) = (word(off)?, word(off + 2)?, word(off + 4)? == 1);
+    let end = off.checked_add(len)?;
+    if len < 6 || end > d.len() {
+        return None;
+    }
+    let mut key = Vec::new();
+    let mut p = off + 6;
+    loop {
+        let c = word(p)? as u16;
+        p += 2;
+        if c == 0 {
+            break;
+        }
+        key.push(c);
+        if p >= end {
+            return None;
+        }
+    }
+    let p = ((p + 3) & !3).min(end);
+    let vend = p.saturating_add(if text { vlen * 2 } else { vlen }).min(end);
+    Some((String::from_utf16_lossy(&key), &d[p..vend], ((vend + 3) & !3).min(end)..end))
+}
+
+/// The nodes in `r`, one after another (each starts on a 4-byte boundary).
+fn ver_children(d: &[u8], r: std::ops::Range<usize>) -> Vec<(String, &[u8], std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut off = r.start;
+    while off + 6 <= r.end && out.len() < 1024 {
+        let Some(node) = ver_node(d, off) else { break };
+        let len = usize::from(u16::from_le_bytes([d[off], d[off + 1]]));
+        out.push(node);
+        off = (off + len + 3) & !3;
+    }
+    out
+}
+
+/// FileDescription from a version resource: from the string table its Translation names (as
+/// Windows' VerQueryValue lookup does), else from the first table that has one.
+fn version_description(d: &[u8]) -> Option<String> {
+    let (key, _, kids) = ver_node(d, 0)?;
+    if key != "VS_VERSION_INFO" {
+        return None;
+    }
+    let top = ver_children(d, kids);
+    let want = top.iter().filter(|(k, ..)| k == "VarFileInfo").flat_map(|(_, _, r)| ver_children(d, r.clone())).find(|(k, v, _)| k == "Translation" && v.len() >= 4).map(|(_, v, _)| {
+        format!("{:04x}{:04x}", u16::from_le_bytes([v[0], v[1]]), u16::from_le_bytes([v[2], v[3]]))
+    });
+    let tables: Vec<_> = top.iter().filter(|(k, ..)| k == "StringFileInfo").flat_map(|(_, _, r)| ver_children(d, r.clone())).collect();
+    let desc = |(_, _, r): &(String, &[u8], std::ops::Range<usize>)| {
+        ver_children(d, r.clone()).into_iter().find(|(k, ..)| k == "FileDescription").and_then(|(_, v, _)| {
+            let w: Vec<u16> = v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+            Some(String::from_utf16_lossy(&w).trim().to_string()).filter(|s| !s.is_empty())
+        })
+    };
+    let preferred = want.and_then(|w| tables.iter().find(|t| t.0.eq_ignore_ascii_case(&w)).and_then(desc));
+    preferred.or_else(|| tables.iter().find_map(desc))
+}
+
+/// Opens each folder on the way to `path` (from the drive root down) and then the file, without
+/// following links, and returns None if any of them is a link or junction. The handles deny delete
+/// sharing, so while they are held nothing on the path can be renamed, deleted or replaced. The
+/// last handle is the file itself, open for reading. (A non-empty folder can't become a link.)
+fn pin_local(path: &str) -> Option<Vec<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::{Component, Path};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    let p = Path::new(path);
+    if p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return None;
+    }
+    let mut parts: Vec<&Path> = p.ancestors().collect();
+    parts.reverse();
+    let last = parts.len() - 1;
+    let mut held = Vec::new();
+    for (i, part) in parts.into_iter().enumerate().skip(1) {
+        // Folders also share write (others may be adding files to them); the exe shares read only,
+        // so its contents can't change while it is read.
+        let (access, share) = if i == last { (FILE_GENERIC_READ.0, FILE_SHARE_READ) } else { (FILE_READ_ATTRIBUTES.0, FILE_SHARE_READ | FILE_SHARE_WRITE) };
+        let h = unsafe { CreateFileW(&HSTRING::from(part.as_os_str()), access, share, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None) }.ok()?;
+        let h = unsafe { OwnedHandle::from_raw_handle(h.0) };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(h.as_raw_handle()), &mut info) }.ok()?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return None;
+        }
+        held.push(h);
+    }
+    Some(held)
+}
+
 /// Plain name for an app key, using the exe's description as a fallback.
 pub fn label(key: &str) -> String {
     let path = key.split('|').next().unwrap_or(key);
-    // Never open a network path (\\host\share\x.exe): the recorder is SYSTEM and would send the
-    // PC's credentials to that host.
-    let desc = if path.contains('\\') && !path.starts_with(r"\\") { file_description(path) } else { None };
+    // Never open a network path (\\host\share\x.exe, or a drive letter mapped to a share): the
+    // recorder is SYSTEM and would send the PC's credentials to that host.
+    let local = path.as_bytes().get(1..3) == Some(b":\\".as_slice())
+        && matches!(unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&windows::core::HSTRING::from(&path[..3])) }, 2 | 3); // removable, fixed
+    // Links and junctions on the path are refused, and the version info is read from that open
+    // file, never by name again.
+    let desc = if local { pin_local(path).and_then(|mut held| description_from(&std::fs::File::from(held.pop()?))) } else { None };
     // Capped so a huge version string can't push the browser bridge's reply past Chrome's 1 MB limit.
     crate::names::plain(key, desc.as_deref()).chars().take(200).collect()
 }
@@ -229,4 +398,70 @@ pub fn adapter_totals() -> (u64, u64) {
         }
     }
     (rx, tx)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pin_local_refuses_links() {
+        let dir = std::env::temp_dir().join(format!("netstop-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real").join("a.exe"), b"x").unwrap();
+        let real = dir.join("real").join("a.exe");
+        assert!(super::pin_local(real.to_str().unwrap()).is_some());
+        // The bug: a link on the path (here a junction; a symlink to \host\share works the same) was followed.
+        let link = dir.join("link");
+        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(dir.join("real")).output().unwrap().status.success();
+        assert!(ok, "could not create a junction");
+        assert!(super::pin_local(link.join("a.exe").to_str().unwrap()).is_none());
+        assert!(super::pin_local(&format!(r"{}\..\real\a.exe", link.display())).is_none());
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn reads_the_same_description_as_windows() {
+        let sys = crate::winutil::system32("");
+        let mut checked = 0;
+        for exe in ["notepad.exe", "cmd.exe", "svchost.exe", "explorer.exe", "taskmgr.exe", "msiexec.exe", "whoami.exe", "icacls.exe", "schtasks.exe", "kernel32.dll", "shell32.dll", "ntdll.dll"] {
+            let path = sys.join(exe);
+            let Some(want) = super::file_description(path.to_str().unwrap()) else { continue };
+            let held = super::pin_local(path.to_str().unwrap()).map(|mut h| h.pop().unwrap());
+            let got = held.and_then(|h| super::description_from(&std::fs::File::from(h)));
+            assert_eq!(got.as_deref(), Some(want.as_str()), "{exe}");
+            checked += 1;
+        }
+        assert!(checked >= 8, "only {checked} system files had a description");
+    }
+
+    #[test]
+    fn junk_files_give_no_description() {
+        let dir = std::env::temp_dir().join(format!("netstop-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Truncations of a real exe at many points, and corrupted headers: never a panic.
+        let real = std::fs::read(crate::winutil::system32("notepad.exe")).unwrap();
+        let mut cases: Vec<Vec<u8>> = (0..real.len()).step_by(real.len() / 200 + 1).map(|n| real[..n].to_vec()).collect();
+        cases.push(b"MZ".to_vec());
+        let mut bad = real.clone();
+        bad[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        cases.push(bad);
+        for (i, data) in cases.iter().enumerate() {
+            let p = dir.join(format!("{i}.exe"));
+            std::fs::write(&p, data).unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            let _ = super::description_from(&f);
+        }
+        // Fuzz the version block parser directly.
+        for seed in 0..2000u32 {
+            let mut x = seed.wrapping_mul(2_654_435_761);
+            let d: Vec<u8> = (0..(seed % 300) as usize).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
+            let _ = super::version_description(&d);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

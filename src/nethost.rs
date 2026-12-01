@@ -56,7 +56,7 @@ pub fn answer(raw: &[u8]) -> String {
     if req.cmd != "day" {
         return err("unknown command");
     }
-    match crate::db::open_ro() {
+    match crate::db::open_view() {
         Ok(conn) => reply(&conn, req),
         Err(_) => err("No data yet. Is the NetStop recorder installed and running?"),
     }

@@ -2,7 +2,8 @@
 //! Security: the boot-time task runs as SYSTEM, so it must only ever point at a copy of the exe in
 //! Program Files (admin-only writable). The data folder is locked to admins + SYSTEM for writing,
 //! read-only for the account that installed it (so its browser extension can read reports; other
-//! accounts on the PC can't, and nothing can change them).
+//! accounts on the PC can't, and nothing can change them). That account reads a copy in view\,
+//! never the live database, so it can't hold a lock that stops the recorder.
 
 use crate::winutil::{program_files, system32};
 use std::path::{Path, PathBuf};
@@ -54,15 +55,16 @@ fn task_xml(exe: &Path) -> String {
 
 /// Any user can create folders in ProgramData, so an existing data folder may have been planted
 /// (with links inside that would redirect SYSTEM's writes or icacls). Keep it only if it is a real
-/// folder owned by Administrators or SYSTEM, which only a previous install can produce.
-fn data_dir_trusted(dir: &Path) -> Result<bool, String> {
+/// folder owned by Administrators or SYSTEM, which only a previous install can produce. A missing
+/// folder is not trusted: any user may create one at that name a moment later.
+pub fn data_dir_trusted(dir: &Path) -> Result<bool, String> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows::Win32::Security::{IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid};
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
     };
     if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
@@ -81,20 +83,27 @@ fn data_dir_trusted(dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// SYSTEM + Administrators: full. Installing user: read only. Protected, so nothing looser inherits.
-fn sddl(reader_sid: &str) -> String {
+/// Data folder: SYSTEM + Administrators full, inherited by everything inside. The installing user
+/// may only see the folder itself (owner check, traverse), so they can't open or lock traffic.db.
+/// Protected, so nothing looser inherits.
+fn data_sddl(reader_sid: &str) -> String {
+    format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a0;;;{reader_sid})")
+}
+
+/// view\ holds the copy the browser bridge reads: the installing user may read it.
+fn view_sddl(reader_sid: &str) -> String {
     format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;{reader_sid})")
 }
 
 /// Creates `dir` with its final ACL in one call; fails if anything already exists there.
-fn create_locked_dir(dir: &Path, reader_sid: &str) -> Result<(), String> {
+fn create_locked_dir(dir: &Path, sddl: &str) -> Result<(), String> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::CreateDirectoryW;
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl(reader_sid)), 1, &mut sd, None).map_err(|e| format!("security descriptor: {e}"))?;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), 1, &mut sd, None).map_err(|e| format!("security descriptor: {e}"))?;
         let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
         let r = CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&sa));
         let _ = LocalFree(Some(HLOCAL(sd.0)));
@@ -105,7 +114,7 @@ fn create_locked_dir(dir: &Path, reader_sid: &str) -> Result<(), String> {
 /// Replaces an existing folder's owner and whole DACL with `sddl` in one call (icacls /grant:r would
 /// keep entries for anyone it doesn't name, e.g. an older install's Users:RX). The folder was checked
 /// to be a real folder, not a link, by `data_dir_trusted`.
-fn lock_dir(dir: &Path, reader_sid: &str) -> Result<(), String> {
+fn lock_dir(dir: &Path, sddl: &str) -> Result<(), String> {
     use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW};
     use windows::Win32::Security::{
@@ -114,7 +123,7 @@ fn lock_dir(dir: &Path, reader_sid: &str) -> Result<(), String> {
     use windows::core::BOOL;
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl(reader_sid)), 1, &mut sd, None).map_err(|e| format!("security descriptor: {e}"))?;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), 1, &mut sd, None).map_err(|e| format!("security descriptor: {e}"))?;
         let (mut present, mut defaulted, mut dacl, mut owner) = (BOOL(0), BOOL(0), std::ptr::null_mut::<ACL>(), PSID::default());
         let r = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
             .and_then(|_| GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted))
@@ -162,25 +171,44 @@ pub fn install() -> Result<String, String> {
         return Err(format!("could not read your account ID from whoami ({me_sid:?})"));
     }
 
-    let data = crate::db::data_dir();
+    let (data, view) = (crate::db::data_dir(), crate::db::view_dir());
+    // Decided once: an admin-owned folder can't be deleted or swapped by users (they have no delete
+    // right on it or on ProgramData), so only that one is adopted. Anything else is removed and made
+    // anew; a user re-creating the name in between makes create_locked_dir fail instead of being adopted.
     if !data_dir_trusted(&data)? {
-        // std's remove_dir_all deletes links themselves, never what they point at.
-        std::fs::remove_dir_all(&data).or_else(|_| std::fs::remove_file(&data)).map_err(|e| format!("{} was not created by NetStop and could not be removed: {e}", data.display()))?;
-    }
-    if !data.exists() {
+        if std::fs::symlink_metadata(&data).is_ok() {
+            // std's remove_dir_all deletes links themselves, never what they point at.
+            std::fs::remove_dir_all(&data).or_else(|_| std::fs::remove_file(&data)).map_err(|e| format!("{} was not created by NetStop and could not be removed: {e}", data.display()))?;
+        }
         // Born locked: a folder made with ProgramData's inherited ACL lets any user drop files in
         // (and keep them open) before icacls runs.
-        create_locked_dir(&data, &me_sid)?;
+        create_locked_dir(&data, &data_sddl(&me_sid))?;
     } else {
-        // Existing folder from a previous install. Lock the folder itself first (one ACL write, never
-        // looser in between), then make everything inside inherit it. /L: act on links, not targets.
-        lock_dir(&data, &me_sid)?;
+        // Existing folder from a previous install (users could never write into it). NetStop keeps
+        // only plain files and its own view\ here. Delete anything else first (folders, junctions,
+        // links, e.g. planted under a 1.0.0 install) so neither the ACL write nor the recursive
+        // icacls below can reach outside. /L: act on links, not targets.
+        for entry in std::fs::read_dir(&data).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if path == view && data_dir_trusted(&path) == Ok(true) {
+                continue; // a real folder owned by admins: made by an earlier install, relocked below
+            }
+            if !meta.is_file() || std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+                // std removes links themselves, never what they point at.
+                std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_dir(&path)).or_else(|_| std::fs::remove_file(&path)).map_err(|e| format!("remove {}: {e}", path.display()))?;
+            }
+        }
+        // Then the folder itself (one ACL write, never looser in between); everything inside inherits it.
+        lock_dir(&data, &data_sddl(&me_sid))?;
         if std::fs::read_dir(&data).map_err(|e| e.to_string())?.next().is_some() {
             let inside = data.join("*").display().to_string();
             run("icacls.exe", &[&inside, "/setowner", "*S-1-5-32-544", "/T", "/C", "/L"])?;
             run("icacls.exe", &[&inside, "/reset", "/T", "/C", "/L"])?; // drops explicit entries anyone added
         }
     }
+    // After icacls (its /reset drops view's own ACL). Users get no write access to it.
+    if view.exists() { lock_dir(&view, &view_sddl(&me_sid))? } else { create_locked_dir(&view, &view_sddl(&me_sid))? }
     drop(crate::db::open_rw().map_err(|e| format!("create database: {e}"))?);
     // The recorder's single-instance lock: users get no access at all, so they can't hold it open.
     let lock = crate::recorder::lock_path();
@@ -269,10 +297,11 @@ mod tests {
         use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         use windows::Win32::Security::PSECURITY_DESCRIPTOR;
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        let s = super::sddl("S-1-5-21-1-2-3-1001");
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(&windows::core::HSTRING::from(s), 1, &mut sd, None).unwrap();
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        for s in [super::data_sddl("S-1-5-21-1-2-3-1001"), super::view_sddl("S-1-5-21-1-2-3-1001")] {
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(&windows::core::HSTRING::from(s), 1, &mut sd, None).unwrap();
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
         }
     }
 }
