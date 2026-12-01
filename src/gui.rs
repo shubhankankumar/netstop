@@ -128,8 +128,11 @@ pub struct App {
     rx: Receiver<Msg>,
     tab: Tab,
     status: String,
-    // Names
+    // Names. Exe descriptions are read on a worker: the file may be another user's, who can make
+    // the read hang (an oplock), and the window must never wait on it.
     labels: HashMap<Arc<str>, String>,
+    label_ask: std::sync::mpsc::SyncSender<Arc<str>>,
+    label_done: Receiver<(Arc<str>, String)>,
     renames: HashMap<String, String>,
     renaming: Option<(String, String)>,
     // Firewall: NetStop's rule names (the source of truth for "blocked") and changes in flight.
@@ -167,6 +170,7 @@ pub struct App {
 impl App {
     pub fn new(backend: Backend, live: Arc<Mutex<Live>>, capture_error: Option<String>, renames: HashMap<String, String>) -> Self {
         let (tx, rx) = channel();
+        let (label_ask, label_done) = crate::recorder::spawn_labeler(crate::procinfo::label);
         let app = App {
             backend: Arc::new(backend),
             live,
@@ -176,6 +180,8 @@ impl App {
             tab: Tab::Now,
             status: String::new(),
             labels: HashMap::new(),
+            label_ask,
+            label_done,
             renames,
             renaming: None,
             fw_rules: HashSet::new(),
@@ -283,7 +289,16 @@ impl App {
         if let Some(n) = self.renames.get(&**key) {
             return n.clone();
         }
-        self.labels.entry(key.clone()).or_insert_with(|| crate::procinfo::label(key)).clone()
+        self.labels.extend(self.label_done.try_iter());
+        if let Some(l) = self.labels.get(key) {
+            return l.clone();
+        }
+        // Until the worker answers: the name from the path alone (what label gives without a description).
+        let l: String = crate::names::plain(key, None).chars().take(200).collect();
+        if self.label_ask.try_send(key.clone()).is_ok() {
+            self.labels.insert(key.clone(), l.clone()); // a stuck worker means asking again later
+        }
+        l
     }
 
     /// History rows carry the name the report found; a rename made since then wins.

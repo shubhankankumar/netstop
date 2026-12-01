@@ -104,7 +104,7 @@ fn publish(c: &Connection, tmp: &std::path::Path, dst: &std::path::Path) -> Resu
 fn check_dir() -> rusqlite::Result<()> {
     let dir = data_dir();
     match crate::install::data_dir_trusted(&dir) {
-        Ok(true) if dir.is_dir() => Ok(()),
+        Ok(true) => Ok(()), // false when missing: never one lookup for trust and another for existence
         _ => Err(rusqlite::Error::InvalidPath(dir)),
     }
 }
@@ -151,8 +151,14 @@ pub fn is_full(e: &rusqlite::Error) -> bool {
 }
 
 /// At the size cap, deletes the oldest hour of traffic even if it is under 7 days old. Prune is
-/// age-only, so a flood of new rows (e.g. many exe copies) would otherwise fail every write for days.
+/// age-only, so a flood of new rows would otherwise fail every write for days. Only at our own cap:
+/// a full disk (which any user can cause) is not fixed by deleting history, so then nothing is deleted.
 pub fn make_room(c: &Connection) -> rusqlite::Result<usize> {
+    let pages = |p: &str| c.pragma_query_value(None, p, |r| r.get::<_, i64>(0));
+    // A failed write rolled back, so the file sits a batch below the cap, not at it.
+    if pages("page_count")? < pages("max_page_count")? / 10 * 9 {
+        return Ok(0);
+    }
     c.execute("DELETE FROM traffic WHERE minute < (SELECT MIN(minute) FROM traffic) + 60", [])
 }
 
@@ -185,14 +191,17 @@ mod tests {
     fn full_database_makes_room() {
         let mut c = Connection::open_in_memory().unwrap();
         c.execute_batch(SCHEMA).unwrap();
-        c.pragma_update(None, "max_page_count", 64).unwrap();
+        c.pragma_update(None, "max_page_count", 1024).unwrap(); // 4 MB; one batch is ~1-2% of it, as in real use
         let batch = |m: i64, n: u32| {
             (0..n)
                 .map(|i| (Key { minute: m, app: Arc::from(format!(r"C:\Users\u\copy{}\x.exe", i % 50)), host: Arc::from(format!("10.0.{}.{}", i / 256, i % 256)), port: 443, proto: 6 }, (1, 1)))
                 .collect::<HashMap<_, _>>()
         };
         // The bug: recent rows alone reach the cap, age-based prune frees nothing, every flush fails.
-        let mut m = chrono::Utc::now().timestamp() / 60 - 120;
+        let mut m = chrono::Utc::now().timestamp() / 60 - 600;
+        // Below the cap (e.g. a full disk, not a full database) nothing is deleted.
+        flush(&mut c, &batch(m, 5), &[]).unwrap();
+        assert_eq!(make_room(&c).unwrap(), 0);
         let err = loop {
             if let Err(e) = flush(&mut c, &batch(m, 300), &[]) {
                 break e;

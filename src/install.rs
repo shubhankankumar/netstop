@@ -55,7 +55,8 @@ fn task_xml(exe: &Path) -> String {
 
 /// Any user can create folders in ProgramData, so an existing data folder may have been planted
 /// (with links inside that would redirect SYSTEM's writes or icacls). Keep it only if it is a real
-/// folder owned by Administrators or SYSTEM, which only a previous install can produce.
+/// folder owned by Administrators or SYSTEM, which only a previous install can produce. A missing
+/// folder is not trusted: any user may create one at that name a moment later.
 pub fn data_dir_trusted(dir: &Path) -> Result<bool, String> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
@@ -63,7 +64,7 @@ pub fn data_dir_trusted(dir: &Path) -> Result<bool, String> {
     use windows::Win32::Security::{IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid};
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
     };
     if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
@@ -171,11 +172,14 @@ pub fn install() -> Result<String, String> {
     }
 
     let (data, view) = (crate::db::data_dir(), crate::db::view_dir());
+    // Decided once: an admin-owned folder can't be deleted or swapped by users (they have no delete
+    // right on it or on ProgramData), so only that one is adopted. Anything else is removed and made
+    // anew; a user re-creating the name in between makes create_locked_dir fail instead of being adopted.
     if !data_dir_trusted(&data)? {
-        // std's remove_dir_all deletes links themselves, never what they point at.
-        std::fs::remove_dir_all(&data).or_else(|_| std::fs::remove_file(&data)).map_err(|e| format!("{} was not created by NetStop and could not be removed: {e}", data.display()))?;
-    }
-    if !data.exists() {
+        if std::fs::symlink_metadata(&data).is_ok() {
+            // std's remove_dir_all deletes links themselves, never what they point at.
+            std::fs::remove_dir_all(&data).or_else(|_| std::fs::remove_file(&data)).map_err(|e| format!("{} was not created by NetStop and could not be removed: {e}", data.display()))?;
+        }
         // Born locked: a folder made with ProgramData's inherited ACL lets any user drop files in
         // (and keep them open) before icacls runs.
         create_locked_dir(&data, &data_sddl(&me_sid))?;

@@ -8,11 +8,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_ROWS_PER_APP_MINUTE: usize = 300;
+/// New rows per hour, in bytes on disk (an upper bound, see `row_cost`). 168 hours of this is
+/// under the 1 GiB cap, so no flood (e.g. many exe copies, which the per-program limit can't stop)
+/// ever reaches the cap within the 7 days history is kept, and real history is never pushed out.
+/// Normal use writes about 1% of it.
+const MAX_BYTES_PER_HOUR: usize = 6 << 20;
 const MAX_PENDING: usize = 200_000;
 /// Host name for traffic folded together once a program passes the per-minute row limit.
 pub const OTHER: &str = "(many other addresses)";
-/// (minute, program) -> the distinct (host, port, protocol) rows it has used that minute.
-type Seen = HashMap<(i64, Arc<str>), HashSet<(Arc<str>, u16, u8)>>;
+/// Program name for traffic folded together once the hour's budget for new rows is spent.
+pub const OVER_BUDGET: &str = "(too much new traffic this hour)";
+#[derive(Default)]
+struct Seen {
+    /// (minute, program) -> the distinct (host, port, protocol) rows it has used that minute.
+    rows: HashMap<(i64, Arc<str>), HashSet<(Arc<str>, u16, u8)>>,
+    /// The current hour and the estimated bytes of new rows written in it.
+    hour: (i64, usize),
+}
 
 /// Held open with no sharing while the recorder runs. Lives in the admin-only data folder, with
 /// no user access at all (set at install), so another account can't hold it to stop recording.
@@ -38,13 +50,13 @@ pub fn run() -> Result<(), String> {
     // Distinct (host, port) rows per (minute, app) so far. Spoofed UDP sources would otherwise add
     // a row each and grow the database without limit.
     let seen: Arc<Mutex<Seen>> = Arc::default();
-    let other: Arc<str> = Arc::from(OTHER);
+    let (other, over): (Arc<str>, Arc<str>) = (Arc::from(OTHER), Arc::from(OVER_BUDGET));
     let (p, s) = (pending.clone(), seen.clone());
     let _trace = capture::start(
         "NetStop-Recorder",
         Arc::new(move |e| {
             let mut k = Key { minute: e.unix_ms / 60_000, app: e.app.clone(), host: e.host_or_ip(), port: e.port, proto: e.proto };
-            cap(s.lock().unwrap_or_else(|e| e.into_inner()).entry((k.minute, k.app.clone())).or_default(), &mut k, &other);
+            cap(&mut s.lock().unwrap_or_else(|e| e.into_inner()), &mut k, &other, &over);
             let mut m = p.lock().unwrap_or_else(|e| e.into_inner());
             let v = m.entry(k).or_default();
             match e.dir {
@@ -81,7 +93,7 @@ pub fn run() -> Result<(), String> {
         }
         let batch = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
         let now_min = chrono::Utc::now().timestamp() / 60;
-        seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|(m, _), _| *m >= now_min - 2);
+        seen.lock().unwrap_or_else(|e| e.into_inner()).rows.retain(|(m, _), _| *m >= now_min - 2);
         for k in batch.keys() {
             // A full queue means the labeler is stuck; the app is asked again on a later flush.
             if !asked.contains(&k.app) && ask.try_send(k.app.clone()).is_ok() {
@@ -113,7 +125,7 @@ pub fn run() -> Result<(), String> {
 
 /// Program names are read on their own thread: reading an exe's version info opens a file a user
 /// controls and can hang (e.g. they hold an oplock on it), and the flush loop must never wait on that.
-fn spawn_labeler(label: fn(&str) -> String) -> (std::sync::mpsc::SyncSender<Arc<str>>, std::sync::mpsc::Receiver<(Arc<str>, String)>) {
+pub(crate) fn spawn_labeler(label: fn(&str) -> String) -> (std::sync::mpsc::SyncSender<Arc<str>>, std::sync::mpsc::Receiver<(Arc<str>, String)>) {
     let (ask, asked) = std::sync::mpsc::sync_channel::<Arc<str>>(1000);
     let (tell, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -127,18 +139,37 @@ fn spawn_labeler(label: fn(&str) -> String) -> (std::sync::mpsc::SyncSender<Arc<
     (ask, done)
 }
 
-/// Keeps at most MAX_ROWS_PER_APP_MINUTE distinct (host, port, proto) rows per program per minute;
-/// anything past that is folded into one OTHER row. `seen` is that program's rows this minute.
-fn cap(seen: &mut HashSet<(Arc<str>, u16, u8)>, k: &mut Key, other: &Arc<str>) {
-    let row = (k.host.clone(), k.port, k.proto);
-    if seen.contains(&row) {
+/// Keeps at most MAX_ROWS_PER_APP_MINUTE distinct (host, port, proto) rows per program per minute,
+/// folding the rest into the program's OTHER row, and at most MAX_BYTES_PER_HOUR of new rows in
+/// total, folding the rest into one OVER_BUDGET row. Bytes are always counted, only detail is lost.
+fn cap(seen: &mut Seen, k: &mut Key, other: &Arc<str>, over: &Arc<str>) {
+    let rows = seen.rows.entry((k.minute, k.app.clone())).or_default();
+    if rows.contains(&(k.host.clone(), k.port, k.proto)) {
         return;
     }
-    if seen.len() < MAX_ROWS_PER_APP_MINUTE {
-        seen.insert(row);
-    } else {
+    if rows.len() >= MAX_ROWS_PER_APP_MINUTE {
         (k.host, k.port) = (other.clone(), 0);
+        if rows.contains(&(k.host.clone(), k.port, k.proto)) {
+            return;
+        }
     }
+    if seen.hour.0 != k.minute / 60 {
+        seen.hour = (k.minute / 60, 0);
+    }
+    let cost = row_cost(&k.app, &k.host);
+    if seen.hour.1 + cost > MAX_BYTES_PER_HOUR {
+        (k.app, k.host, k.port) = (over.clone(), other.clone(), 0);
+        return;
+    }
+    seen.hour.1 += cost;
+    rows.insert((k.host.clone(), k.port, k.proto));
+}
+
+/// Upper bound on the disk bytes one new traffic row takes: it is stored three times (table + two
+/// indexes), each copy holding both strings plus ~64 bytes of numbers and record overhead, and
+/// B-tree pages can be as little as half full. Checked against real SQLite in the tests.
+fn row_cost(app: &str, host: &str) -> usize {
+    2 * (3 * (app.len() + host.len()) + 64)
 }
 
 #[cfg(test)]
@@ -146,21 +177,72 @@ mod tests {
     use super::*;
     #[test]
     fn caps_rows_per_minute() {
-        let other: Arc<str> = Arc::from(OTHER);
-        let mut seen = HashSet::new();
+        let (other, over): (Arc<str>, Arc<str>) = (Arc::from(OTHER), Arc::from(OVER_BUDGET));
+        let mut seen = Seen::default();
         let key = |i: u32| Key { minute: 1, app: Arc::from("a"), host: Arc::from(format!("10.0.{}.{}", i / 256, i % 256)), port: 53, proto: 17 };
         for i in 0..MAX_ROWS_PER_APP_MINUTE as u32 {
             let mut k = key(i);
-            cap(&mut seen, &mut k, &other);
+            cap(&mut seen, &mut k, &other, &over);
             assert_ne!(&*k.host, OTHER);
         }
         let mut k = key(5); // already seen: keeps its own row
-        cap(&mut seen, &mut k, &other);
+        cap(&mut seen, &mut k, &other, &over);
         assert_eq!(&*k.host, "10.0.0.5");
         let mut k = key(9999); // one too many: folded
-        cap(&mut seen, &mut k, &other);
-        assert_eq!((&*k.host, k.port), (OTHER, 0));
-        assert_eq!(seen.len(), MAX_ROWS_PER_APP_MINUTE);
+        cap(&mut seen, &mut k, &other, &over);
+        assert_eq!((&*k.app, &*k.host, k.port), ("a", OTHER, 0));
+        assert_eq!(seen.rows[&(1, Arc::from("a"))].len(), MAX_ROWS_PER_APP_MINUTE + 1); // + the OTHER row
+    }
+
+    #[test]
+    fn row_cost_is_an_upper_bound_on_real_disk_use() {
+        assert!(MAX_BYTES_PER_HOUR * 168 < 1 << 30, "a week of the budget must fit the 1 GiB cap");
+        // Short, typical and longest-possible rows, in random order like real traffic.
+        for (app_len, host_len) in [(8, 7), (60, 25), (260, 253)] {
+            let mut c = rusqlite::Connection::open_in_memory().unwrap();
+            c.execute_batch(db::SCHEMA).unwrap();
+            let pages = |c: &rusqlite::Connection| c.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0)).unwrap() as usize;
+            let start = pages(&c);
+            let (mut cost, mut x) = (0, 2_463_534_242u32);
+            for minute in 0..60 {
+                let batch: HashMap<Key, (u64, u64)> = (0..300)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        let app = format!(r"C:\p{}\{}", x % 50, x % 7);
+                        let host = format!("{}", x % 1_000_000);
+                        let pad = |s: String, n: usize| format!("{s}{}", "a".repeat(n.saturating_sub(s.len())));
+                        (Key { minute, app: Arc::from(pad(app, app_len)), host: Arc::from(pad(host, host_len)), port: (x % 65_000) as u16, proto: 6 }, (u64::MAX / 2, u64::MAX / 2))
+                    })
+                    .collect();
+                cost += batch.keys().map(|k| row_cost(&k.app, &k.host)).sum::<usize>();
+                db::flush(&mut c, &batch, &[]).unwrap();
+            }
+            let used = (pages(&c) - start) * 4096;
+            assert!(used <= cost, "rows of {app_len}+{host_len} chars: {used} bytes on disk, estimated {cost}");
+        }
+    }
+
+    #[test]
+    fn many_programs_cant_flood_past_the_hourly_budget() {
+        let (other, over): (Arc<str>, Arc<str>) = (Arc::from(OTHER), Arc::from(OVER_BUDGET));
+        let mut seen = Seen::default();
+        let (mut kept, mut folded) = (0usize, 0usize);
+        // The bug: 1000 exe copies x 300 rows each were all admitted, filling the 1 GB cap within hours.
+        for copy in 0..1000 {
+            for i in 0..300u32 {
+                let mut k = Key { minute: 60, app: Arc::from(format!(r"C:\Users\u\copy{copy}\flood.exe")), host: Arc::from(format!("192.0.2.{}", i % 256)), port: i as u16, proto: 17 };
+                cap(&mut seen, &mut k, &other, &over);
+                if &*k.app == OVER_BUDGET { folded += 1 } else { kept += 1 }
+            }
+        }
+        assert!(seen.hour.1 <= MAX_BYTES_PER_HOUR);
+        assert!(kept < 30_000 && folded > 250_000, "kept {kept}, folded {folded}");
+        // A new hour starts a fresh budget.
+        let mut k = Key { minute: 120, app: Arc::from(r"C:\a.exe"), host: Arc::from("example.com"), port: 443, proto: 6 };
+        cap(&mut seen, &mut k, &other, &over);
+        assert_eq!(&*k.app, r"C:\a.exe");
     }
 
     #[test]

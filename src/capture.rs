@@ -84,6 +84,17 @@ pub fn dns_ips(results: &str) -> Vec<IpAddr> {
         .collect()
 }
 
+/// Removes every entry of the process with the most entries.
+fn evict_biggest(map: &mut HashMap<(u32, IpAddr), Arc<str>>) {
+    let mut count: HashMap<u32, usize> = HashMap::new();
+    for (pid, _) in map.keys() {
+        *count.entry(*pid).or_default() += 1;
+    }
+    if let Some((&worst, _)) = count.iter().max_by_key(|(_, n)| **n) {
+        map.retain(|(pid, _), _| *pid != worst);
+    }
+}
+
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// The real Windows providers are decoded from their installed manifest. Another process could
@@ -170,12 +181,16 @@ pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
             }
             let name: Arc<str> = Arc::from(name);
             let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
-            // shortcut: wipe the map at 100k entries instead of LRU; names come back on the next lookup.
-            if s.dns.len() > 100_000 || s.dns_pid.len() > 100_000 {
-                s.dns.clear();
-                s.dns_pid.clear();
-            }
             let pid = rec.process_id();
+            // shortcut: wipe the shared map at 100k entries instead of LRU; names come back on the next lookup.
+            if s.dns.len() > 100_000 {
+                s.dns.clear();
+            }
+            // Per-program answers: drop only the biggest asker's (normally whoever is flooding), so one
+            // program's flood of lookups can't erase the answers that name other programs' traffic.
+            if s.dns_pid.len() > 100_000 {
+                evict_biggest(&mut s.dns_pid);
+            }
             for ip in dns_ips(&results) {
                 s.dns.insert(ip, name.clone());
                 s.dns_pid.insert((pid, ip), name.clone());
@@ -225,5 +240,18 @@ mod tests {
         assert_eq!(classify(10), Some((Dir::Up, 6)));
         assert_eq!(classify(59), Some((Dir::Down, 17)));
         assert_eq!(classify(14), None);
+    }
+
+    #[test]
+    fn a_lookup_flood_only_evicts_the_flooder() {
+        let ip = |i: u32| IpAddr::from(i.to_be_bytes());
+        let mut m = HashMap::new();
+        m.insert((7, ip(1)), Arc::from("real.example")); // another program's own answer
+        for i in 0..1000 {
+            m.insert((99, ip(i + 10)), Arc::from("flood.example"));
+        }
+        evict_biggest(&mut m);
+        assert_eq!(m.get(&(7, ip(1))).map(|s| &**s), Some("real.example"));
+        assert_eq!(m.len(), 1);
     }
 }
