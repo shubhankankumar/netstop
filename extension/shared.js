@@ -56,7 +56,8 @@ function todayStr() {
 function recorderStatus(lastWrite) {
   if (!lastWrite) return { text: "Recorder has not saved anything yet", warn: true };
   const ago = Math.round(Date.now() / 1000 - lastWrite);
-  if (ago > 120) return { text: `Recorder last saved ${Math.round(ago / 60)} min ago`, warn: true };
+  // The bridge reads a copy refreshed about once a minute (longer on a big database).
+  if (ago > 300) return { text: `Recorder last saved ${Math.round(ago / 60)} min ago`, warn: true };
   return { text: `Recorder saved ${Math.max(ago, 1)} s ago`, warn: false };
 }
 

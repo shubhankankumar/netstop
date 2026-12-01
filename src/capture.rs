@@ -86,6 +86,13 @@ pub fn dns_ips(results: &str) -> Vec<IpAddr> {
 
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// The real Windows providers are decoded from their installed manifest. Another process could
+/// send an event under the same GUID with its own embedded (TraceLogging) schema, using field types
+/// ferrisetw panics on (counted strings), and panic=abort would end the recorder. Ignore those.
+fn from_manifest(schema: &ferrisetw::schema::Schema) -> bool {
+    matches!(schema.decoding_source(), ferrisetw::native::DecodingSource::DecodingSourceXMLFile)
+}
+
 /// Starts a real-time session named `name`. Events stream into `sink` on a background thread
 /// until the returned trace is dropped. Needs admin rights.
 pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
@@ -98,6 +105,9 @@ pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
         .add_callback(move |rec: &EventRecord, loc: &SchemaLocator| {
             let Some((dir, proto)) = classify(rec.event_id()) else { return };
             let Ok(schema) = loc.event_schema(rec) else { return };
+            if !from_manifest(&schema) {
+                return;
+            }
             let p = Parser::create(rec, &schema);
             let (Ok(pid), Ok(size), Ok(daddr), Ok(saddr), Ok(dport), Ok(sport)) = (
                 p.try_parse::<u32>("PID"),
@@ -149,6 +159,9 @@ pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
                 return;
             }
             let Ok(schema) = loc.event_schema(rec) else { return };
+            if !from_manifest(&schema) {
+                return;
+            }
             let p = Parser::create(rec, &schema);
             let (Ok(name), Ok(results)) = (p.try_parse::<String>("QueryName"), p.try_parse::<String>("QueryResults")) else { return };
             let name = name.trim_end_matches('.').to_ascii_lowercase();
@@ -180,6 +193,9 @@ pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
                 return; // ProcessStart only
             }
             let Ok(schema) = loc.event_schema(rec) else { return };
+            if !from_manifest(&schema) {
+                return;
+            }
             let p = Parser::create(rec, &schema);
             let (Ok(pid), Ok(image)) = (p.try_parse::<u32>("ProcessID"), p.try_parse::<String>("ImageName")) else { return };
             st.lock().unwrap_or_else(|e| e.into_inner()).resolver.started(pid, &image);

@@ -19,7 +19,37 @@ netstop install    install the boot-time recorder + browser bridge (admin)
 netstop uninstall  remove everything NetStop added (admin)
 netstop record     run the recorder in the foreground (admin)";
 
+/// PE load config: IMAGE_LOAD_CONFIG_DIRECTORY64 at the size mingw uses (0x138; the loader ignores
+/// DependentLoadFlags in the old 0x70-byte form).
+/// GNU ld points the PE header at a symbol with this name (build.rs keeps it from being dropped).
+/// It sets only DependentLoadFlags (byte 78) to 0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32: static imports
+/// (version, iphlpapi, opengl32, tdh...) load before main, from System32 only, never from the exe's
+/// folder (Downloads, where the downloaded exe runs elevated). MSVC builds get the same from build.rs.
+#[cfg(target_env = "gnu")]
+#[repr(C, align(8))]
+struct LoadConfig([u16; 0x9c]);
+#[cfg(target_env = "gnu")]
+#[used]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+static _load_config_used: LoadConfig = {
+    let mut w = [0u16; 0x9c];
+    w[0] = 0x138; // Size
+    w[39] = 0x800; // DependentLoadFlags
+    LoadConfig(w)
+};
+
 fn main() {
+    unsafe {
+        use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+        use windows::Win32::System::Threading::{ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy};
+        // DLLs loaded at run time (e.g. a GPU driver's helpers) come from System32 too, not the exe's folder.
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // Never follow a junction a non-admin made: one swapped into a program's path could send the
+        // recorder (SYSTEM) or the window (admin) to a network share. Windows 11 22H2+; ignored before.
+        let enforce = 1u32; // PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY.EnforceRedirectionTrust
+        let _ = SetProcessMitigationPolicy(ProcessRedirectionTrustPolicy, &enforce as *const u32 as _, 4);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first().map(String::as_str).unwrap_or("");
 

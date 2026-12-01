@@ -54,7 +54,21 @@ pub fn run() -> Result<(), String> {
         }),
     )?;
 
-    let mut labeled: HashSet<Arc<str>> = HashSet::new();
+    // The browser bridge reads a copy (see db::publish_view), refreshed on its own thread so a user
+    // stalling the copy can't stall this loop.
+    std::thread::spawn(|| {
+        loop {
+            let t = Instant::now();
+            if let Err(e) = db::open_ro().map_err(|e| e.to_string()).and_then(|c| db::publish_view(&c)) {
+                eprintln!("netstop: browser copy not updated: {e}");
+            }
+            // Copying holds a read lock that makes commits wait; keep it to ~3% of the time on big databases.
+            std::thread::sleep(Duration::from_secs(60).max(t.elapsed() * 30));
+        }
+    });
+    let (ask, done) = spawn_labeler(crate::procinfo::label);
+    let mut asked: HashSet<Arc<str>> = HashSet::new();
+    let mut ready: Vec<(Arc<str>, String)> = Vec::new();
     let mut last_prune = Instant::now();
     loop {
         // shortcut: up to 5 s of counts are lost if the PC loses power; shorter flushes cost more disk writes.
@@ -63,23 +77,22 @@ pub fn run() -> Result<(), String> {
         if last_prune.elapsed() >= Duration::from_secs(3600) {
             let _ = db::prune(&conn);
             last_prune = Instant::now();
-            labeled.clear(); // prune drops labels of programs gone for 7 days; write them again if they return
+            asked.clear(); // prune drops labels of programs gone for 7 days; write them again if they return
         }
         let batch = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
         let now_min = chrono::Utc::now().timestamp() / 60;
         seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|(m, _), _| *m >= now_min - 2);
-        let labels: Vec<_> = batch
-            .keys()
-            .filter(|k| !labeled.contains(&k.app))
-            .map(|k| k.app.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .map(|a| {
-                let l = crate::procinfo::label(&a);
-                (a, l)
-            })
-            .collect();
-        if let Err(e) = db::flush(&mut conn, &batch, &labels) {
+        for k in batch.keys() {
+            // A full queue means the labeler is stuck; the app is asked again on a later flush.
+            if !asked.contains(&k.app) && ask.try_send(k.app.clone()).is_ok() {
+                asked.insert(k.app.clone());
+            }
+        }
+        ready.extend(done.try_iter());
+        if let Err(e) = db::flush(&mut conn, &batch, &ready) {
+            if db::is_full(&e) {
+                let _ = db::make_room(&conn);
+            }
             // Put the counts back so a locked database doesn't lose them.
             let mut m = pending.lock().unwrap_or_else(|e| e.into_inner());
             if m.len() + batch.len() > MAX_PENDING {
@@ -94,8 +107,24 @@ pub fn run() -> Result<(), String> {
             eprintln!("netstop: write failed, will retry: {e}");
             continue;
         }
-        labeled.extend(labels.into_iter().map(|(a, _)| a));
+        ready.clear();
     }
+}
+
+/// Program names are read on their own thread: reading an exe's version info opens a file a user
+/// controls and can hang (e.g. they hold an oplock on it), and the flush loop must never wait on that.
+fn spawn_labeler(label: fn(&str) -> String) -> (std::sync::mpsc::SyncSender<Arc<str>>, std::sync::mpsc::Receiver<(Arc<str>, String)>) {
+    let (ask, asked) = std::sync::mpsc::sync_channel::<Arc<str>>(1000);
+    let (tell, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for app in asked {
+            let l = label(&app);
+            if tell.send((app, l)).is_err() {
+                break;
+            }
+        }
+    });
+    (ask, done)
 }
 
 /// Keeps at most MAX_ROWS_PER_APP_MINUTE distinct (host, port, proto) rows per program per minute;
@@ -132,5 +161,21 @@ mod tests {
         cap(&mut seen, &mut k, &other);
         assert_eq!((&*k.host, k.port), (OTHER, 0));
         assert_eq!(seen.len(), MAX_ROWS_PER_APP_MINUTE);
+    }
+
+    #[test]
+    fn stuck_label_never_blocks() {
+        fn hang(_: &str) -> String {
+            loop {
+                std::thread::park();
+            }
+        }
+        let (ask, done) = spawn_labeler(hang);
+        let t = Instant::now();
+        for i in 0..2000 {
+            let _ = ask.try_send(Arc::from(format!("app{i}"))); // fills, then fails instead of waiting
+        }
+        assert_eq!(done.try_iter().count(), 0);
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 }

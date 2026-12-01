@@ -160,9 +160,12 @@ pub fn file_description(path: &str) -> Option<String> {
 /// Plain name for an app key, using the exe's description as a fallback.
 pub fn label(key: &str) -> String {
     let path = key.split('|').next().unwrap_or(key);
-    // Never open a network path (\\host\share\x.exe): the recorder is SYSTEM and would send the
-    // PC's credentials to that host.
-    let desc = if path.contains('\\') && !path.starts_with(r"\\") { file_description(path) } else { None };
+    // Never open a network path (\\host\share\x.exe, or a drive letter mapped to a share): the
+    // recorder is SYSTEM and would send the PC's credentials to that host. Junctions swapped into a
+    // local path are refused by the redirection-trust policy set in main.
+    let local = path.as_bytes().get(1..3) == Some(b":\\".as_slice())
+        && matches!(unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&windows::core::HSTRING::from(&path[..3])) }, 2 | 3); // removable, fixed
+    let desc = if local { file_description(path) } else { None };
     // Capped so a huge version string can't push the browser bridge's reply past Chrome's 1 MB limit.
     crate::names::plain(key, desc.as_deref()).chars().take(200).collect()
 }
