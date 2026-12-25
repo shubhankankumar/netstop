@@ -202,16 +202,18 @@ mod tests {
         // Below the cap (e.g. a full disk, not a full database) nothing is deleted.
         flush(&mut c, &batch(m, 5), &[]).unwrap();
         assert_eq!(make_room(&c).unwrap(), 0);
-        let err = loop {
-            if let Err(e) = flush(&mut c, &batch(m, 300), &[]) {
-                break e;
+        // The same map is retried below: a rebuilt one has another row order, which can pack tighter and fit.
+        let (err, rows) = loop {
+            let rows = batch(m, 300);
+            if let Err(e) = flush(&mut c, &rows, &[]) {
+                break (e, rows);
             }
             m += 1;
             assert!(m < chrono::Utc::now().timestamp() / 60, "cap never reached");
         };
         assert!(is_full(&err), "{err}");
         assert_eq!(prune(&c).unwrap(), 0);
-        assert!(flush(&mut c, &batch(m, 300), &[]).is_err());
+        assert!(flush(&mut c, &rows, &[]).is_err());
         // The fix: dropping the oldest hour lets recording go on.
         assert!(make_room(&c).unwrap() > 0);
         flush(&mut c, &batch(m, 10), &[]).unwrap();

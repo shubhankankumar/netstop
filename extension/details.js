@@ -23,7 +23,10 @@ function saveUrl() {
 
 async function load() {
   $("main").replaceChildren(el("div", { class: "state skeleton" }, el("span"), el("span"), el("span")));
-  day = await ask(state.date, true);
+  const wanted = state.date;
+  const reply = await ask(wanted, true);
+  if (wanted !== state.date) return; // a later click already asked for another day
+  day = reply;
   if (day.error) { $("main").replaceChildren(el("p", { class: "state error" }, day.error)); return; }
   $("days").replaceChildren(...day.days.map((d) =>
     el("a", { href: `?date=${d}`, "aria-current": d === state.date ? "page" : null, on: { click: (e) => { e.preventDefault(); state.date = d; state.app = ""; state.hour = null; saveUrl(); load(); } } }, dayLabel(d, day.days))));
