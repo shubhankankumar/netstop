@@ -26,6 +26,7 @@ struct Fake {
     rules: Mutex<HashSet<String>>,
     block_calls: AtomicUsize,
     fail_block: AtomicBool,
+    hold_block: AtomicBool, // a firewall change waits until this is cleared
     fail_day: AtomicBool,
     saved: Mutex<Vec<(String, String)>>,
 }
@@ -62,7 +63,9 @@ fn backend(f: Arc<Fake>) -> Backend {
         fw_rules: Box::new(move || Ok(f1.rules.lock().unwrap().clone())),
         set_blocked: Box::new(move |app, block| {
             f2.block_calls.fetch_add(1, SeqCst);
-            std::thread::sleep(Duration::from_millis(30)); // a real firewall change takes a moment
+            while f2.hold_block.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             if f2.fail_block.load(SeqCst) {
                 return Err("Access is denied.".into());
             }
@@ -203,10 +206,13 @@ fn block_and_unblock_through_the_firewall_backend() {
     let (mut h, _live) = harness(f.clone());
     // Only real program paths get a button: Chrome, WARP and the service row.
     assert_eq!(h.get_all_by_label("Block").count(), 3);
+    f.hold_block.store(true, SeqCst);
     press(&mut h, "Block"); // Chrome: biggest total, first row
     h.run_steps(2);
     // While the change runs, the button is disabled, so a second click can't undo the first.
-    h.get_by_label("…").click();
+    press(&mut h, "…");
+    h.run_steps(2);
+    f.hold_block.store(false, SeqCst);
     wait(&mut h, "block", |a| a.status == "Blocked Google Chrome");
     assert_eq!(f.block_calls.load(SeqCst), 1);
     assert!(f.rules.lock().unwrap().contains(&format!("NetStop block: {CHROME}")));
