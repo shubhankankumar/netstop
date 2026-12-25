@@ -6,7 +6,9 @@ const $ = (id) => document.getElementById(id);
 
 async function load() {
   $("main").replaceChildren(el("div", { class: "state skeleton" }, el("span"), el("span"), el("span")));
-  const day = await ask(date, false);
+  const wanted = date;
+  const day = await ask(wanted, false);
+  if (wanted !== date) return; // a later click already asked for another day
   const main = $("main");
   if (day.error) {
     main.replaceChildren(el("p", { class: "state error" }, day.error));
