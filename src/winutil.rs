@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Shell::{FOLDERID_CommonPrograms, FOLDERID_Downloads, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, IsUserAnAdmin, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellExecuteW};
+use windows::Win32::UI::Shell::{FOLDERID_CommonPrograms, FOLDERID_Downloads, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Windows, IsUserAnAdmin, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HSTRING, PCWSTR};
 
@@ -27,6 +27,10 @@ fn known_folder(id: &GUID, fallback: &str) -> PathBuf {
 
 pub fn program_data() -> PathBuf {
     known_folder(&FOLDERID_ProgramData, r"C:\ProgramData")
+}
+
+pub fn windows() -> PathBuf {
+    known_folder(&FOLDERID_Windows, r"C:\Windows")
 }
 
 pub fn program_files() -> PathBuf {
