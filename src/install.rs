@@ -53,10 +53,25 @@ fn task_xml(exe: &Path) -> String {
     )
 }
 
+/// True once an install has registered itself in HKLM, which only admins can write.
+pub fn installed() -> bool {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    let mut key = HKEY::default();
+    unsafe {
+        let found = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(HOST_KEY), None, KEY_READ, &mut key).is_ok();
+        if found {
+            let _ = RegCloseKey(key);
+        }
+        found
+    }
+}
+
 /// Any user can create folders in ProgramData, so an existing data folder may have been planted
 /// (with links inside that would redirect SYSTEM's writes or icacls). Keep it only if it is a real
-/// folder owned by Administrators or SYSTEM, which only a previous install can produce. A missing
-/// folder is not trusted: any user may create one at that name a moment later.
+/// folder owned by Administrators or SYSTEM. That alone doesn't prove NetStop made it (Windows ships
+/// SYSTEM-owned folders users may rename), so callers check `installed` too: while NetStop is installed
+/// its locked folder holds the name and no user can replace it. A missing folder is not trusted: any
+/// user may create one at that name a moment later.
 pub fn data_dir_trusted(dir: &Path) -> Result<bool, String> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
@@ -172,10 +187,10 @@ pub fn install() -> Result<String, String> {
     }
 
     let (data, view) = (crate::db::data_dir(), crate::db::view_dir());
-    // Decided once: an admin-owned folder can't be deleted or swapped by users (they have no delete
+    // Decided once: an installed NetStop's admin-owned folder can't be deleted or swapped by users (they have no delete
     // right on it or on ProgramData), so only that one is adopted. Anything else is removed and made
     // anew; a user re-creating the name in between makes create_locked_dir fail instead of being adopted.
-    if !data_dir_trusted(&data)? {
+    if !installed() || !data_dir_trusted(&data)? {
         if std::fs::symlink_metadata(&data).is_ok() {
             // std's remove_dir_all deletes links themselves, never what they point at.
             std::fs::remove_dir_all(&data).or_else(|_| std::fs::remove_file(&data)).map_err(|e| format!("{} was not created by NetStop and could not be removed: {e}", data.display()))?;
@@ -209,22 +224,7 @@ pub fn install() -> Result<String, String> {
     }
     // After icacls (its /reset drops view's own ACL). Users get no write access to it.
     if view.exists() { lock_dir(&view, &view_sddl(&me_sid))? } else { create_locked_dir(&view, &view_sddl(&me_sid))? }
-    drop(crate::db::open_rw().map_err(|e| format!("create database: {e}"))?);
-    // The recorder's single-instance lock: users get no access at all, so they can't hold it open.
-    let lock = crate::recorder::lock_path();
-    std::fs::OpenOptions::new().create(true).append(true).open(&lock).map_err(|e| format!("create {}: {e}", lock.display()))?;
-    run("icacls.exe", &[&lock.display().to_string(), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "/L"])?;
-
-    // In Program Files (admin-only), never the data folder, so no user can swap it before schtasks reads it.
-    let xml_path = dir.join("task.xml");
-    let mut bytes = vec![0xFF, 0xFE]; // schtasks wants UTF-16 LE with BOM
-    task_xml(&exe).encode_utf16().for_each(|u| bytes.extend_from_slice(&u.to_le_bytes()));
-    std::fs::write(&xml_path, bytes).map_err(|e| e.to_string())?;
-    let r = run("schtasks.exe", &["/Create", "/TN", TASK, "/XML", &xml_path.display().to_string(), "/F"]);
-    let _ = std::fs::remove_file(&xml_path);
-    r?;
-    run("schtasks.exe", &["/Run", "/TN", TASK])?;
-
+    // Before the database is opened: this key is also what `installed` checks.
     // Browser extension bridge. Path is relative to the manifest, i.e. the exe next to it.
     let manifest = dir.join("chrome-host.json");
     let json = serde_json::json!({
@@ -242,6 +242,22 @@ pub fn install() -> Result<String, String> {
     if r.is_err() {
         return Err(format!("registry write failed: {r:?}"));
     }
+
+    drop(crate::db::open_rw().map_err(|e| format!("create database: {e}"))?);
+    // The recorder's single-instance lock: users get no access at all, so they can't hold it open.
+    let lock = crate::recorder::lock_path();
+    std::fs::OpenOptions::new().create(true).append(true).open(&lock).map_err(|e| format!("create {}: {e}", lock.display()))?;
+    run("icacls.exe", &[&lock.display().to_string(), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "/L"])?;
+
+    // In Program Files (admin-only), never the data folder, so no user can swap it before schtasks reads it.
+    let xml_path = dir.join("task.xml");
+    let mut bytes = vec![0xFF, 0xFE]; // schtasks wants UTF-16 LE with BOM
+    task_xml(&exe).encode_utf16().for_each(|u| bytes.extend_from_slice(&u.to_le_bytes()));
+    std::fs::write(&xml_path, bytes).map_err(|e| e.to_string())?;
+    let r = run("schtasks.exe", &["/Create", "/TN", TASK, "/XML", &xml_path.display().to_string(), "/F"]);
+    let _ = std::fs::remove_file(&xml_path);
+    r?;
+    run("schtasks.exe", &["/Run", "/TN", TASK])?;
 
     // The target never changes, so a reinstall keeps the existing shortcut (COM setup costs ~0.7 s).
     let made = if shortcut().exists() { Ok(()) } else { crate::winutil::create_shortcut(&shortcut(), &exe) };

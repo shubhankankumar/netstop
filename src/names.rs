@@ -70,7 +70,30 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("wslhost.exe", "WSL (Linux)"),
     ("vmmem", "Virtual machine / WSL"),
     ("vmmemwsl", "Virtual machine / WSL"),
-    // Windows itself
+    // Updaters and vendor helpers
+    ("microsoftedgeupdate.exe", "Edge updater"),
+    ("googleupdate.exe", "Google updater"),
+    ("updater.exe", "Updater"),
+    ("officeclicktorun.exe", "Office updater"),
+    ("officec2rclient.exe", "Office updater"),
+    ("armsvc.exe", "Adobe updater"),
+    ("adobe desktop service.exe", "Adobe Creative Cloud"),
+    ("creative cloud.exe", "Adobe Creative Cloud"),
+    ("acrobat.exe", "Adobe Acrobat"),
+    ("acrocef.exe", "Adobe Acrobat"),
+    ("nvcontainer.exe", "NVIDIA background service"),
+    ("nvidia share.exe", "NVIDIA overlay"),
+    ("nvidia web helper.exe", "NVIDIA web helper"),
+    ("nvidia app.exe", "NVIDIA app"),
+    ("amdrsserv.exe", "AMD Radeon software"),
+    ("lenovovantageservice.exe", "Lenovo Vantage"),
+    ("armourycrate.service.exe", "ASUS Armoury Crate"),
+    ("netstop.exe", "NetStop (this app)"),
+];
+
+/// Windows' own programs and its security tools. Used only for programs in WINDOWS_DIRS, so a file
+/// elsewhere can't pass itself off as one of them by its name.
+const WINDOWS: &[(&str, &str)] = &[
     ("system", "Windows core (file sharing, drivers)"),
     ("explorer.exe", "File Explorer & taskbar"),
     ("searchhost.exe", "Start menu search"),
@@ -111,25 +134,6 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("msiexec.exe", "Installer (MSI)"),
     ("sppsvc.exe", "Windows activation"),
     ("slui.exe", "Windows activation"),
-    // Updaters and vendor helpers
-    ("microsoftedgeupdate.exe", "Edge updater"),
-    ("googleupdate.exe", "Google updater"),
-    ("updater.exe", "Updater"),
-    ("officeclicktorun.exe", "Office updater"),
-    ("officec2rclient.exe", "Office updater"),
-    ("armsvc.exe", "Adobe updater"),
-    ("adobe desktop service.exe", "Adobe Creative Cloud"),
-    ("creative cloud.exe", "Adobe Creative Cloud"),
-    ("acrobat.exe", "Adobe Acrobat"),
-    ("acrocef.exe", "Adobe Acrobat"),
-    ("nvcontainer.exe", "NVIDIA background service"),
-    ("nvidia share.exe", "NVIDIA overlay"),
-    ("nvidia web helper.exe", "NVIDIA web helper"),
-    ("nvidia app.exe", "NVIDIA app"),
-    ("amdrsserv.exe", "AMD Radeon software"),
-    ("lenovovantageservice.exe", "Lenovo Vantage"),
-    ("armourycrate.service.exe", "ASUS Armoury Crate"),
-    ("netstop.exe", "NetStop (this app)"),
 ];
 
 /// Windows service short name (lowercase) -> plain name. Services run inside svchost.exe.
@@ -198,6 +202,21 @@ const TUNNELS: &[&str] = &["warp-svc.exe", "openvpn.exe", "tailscaled.exe"];
 static TRUSTED_DIRS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
     [crate::winutil::program_files(), crate::winutil::program_files_x86()].iter().map(|p| format!("{}\\", p.display()).to_ascii_lowercase()).collect()
 });
+
+/// Admin-only folders Windows and Defender run from (Defender updates itself under ProgramData).
+static WINDOWS_DIRS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    let defender = crate::winutil::program_data().join(r"Microsoft\Windows Defender");
+    [crate::winutil::windows(), defender].iter().map(|p| format!("{}\\", p.display()).to_ascii_lowercase()).chain(TRUSTED_DIRS.iter().cloned()).collect()
+});
+
+/// Folders inside C:\Windows that ordinary users can write to.
+const OPEN_DIRS: &[&str] = &[r"\temp\", r"\tasks\", r"\tracing\", r"\spool\", r"\debug\"];
+
+/// True for a program in one of WINDOWS_DIRS, or one Windows gives no folder for (System, vmmem).
+fn in_windows(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    !lower.contains('\\') || (WINDOWS_DIRS.iter().any(|d| lower.starts_with(d.as_str())) && !OPEN_DIRS.iter().any(|d| lower.contains(d)))
+}
 
 pub fn is_tunnel(key: &str) -> bool {
     let (file, svc) = split_key(key);
@@ -269,6 +288,10 @@ pub fn plain(key: &str, description: Option<&str>) -> String {
     if let Some(n) = lookup(PROGRAMS, &lower) {
         return n.to_string();
     }
+    if let Some(n) = lookup(WINDOWS, &lower) {
+        // Not its description either: that is the file's own word too.
+        return if in_windows(key) { n.to_string() } else { format!("{file} (not the Windows one)") };
+    }
     match description.map(str::trim).filter(|d| !d.is_empty()) {
         Some(d) => d.to_string(),
         None => file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file).to_string(),
@@ -287,6 +310,14 @@ mod tests {
         assert_eq!(plain(r"C:\x\Foo.exe", Some("Foo Helper")), "Foo Helper");
         assert_eq!(plain(r"C:\x\Foo.exe", None), "Foo");
         assert_eq!(plain("System", None), "Windows core (file sharing, drivers)");
+        // Windows and security names need a Windows folder, not just the file name.
+        assert_eq!(plain(r"C:\Windows\explorer.exe", None), "File Explorer & taskbar");
+        assert_eq!(plain(r"C:\WINDOWS\System32\lsass.exe", None), "Windows sign-in & security");
+        assert_eq!(plain(r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26110.10-0\MsMpEng.exe", None), "Defender antivirus");
+        assert_eq!(plain(r"C:\Program Files\Windows Defender\MsMpEng.exe", None), "Defender antivirus");
+        for fake in [r"C:\Users\x\MsMpEng.exe", r"C:\ProgramData\MsMpEng.exe", r"C:\Windows\Temp\MsMpEng.exe", r"C:\WindowsX\MsMpEng.exe", r"\Device\Mup\pc\share\MsMpEng.exe"] {
+            assert_eq!(plain(fake, Some("Defender antivirus")), "MsMpEng.exe (not the Windows one)", "{fake}");
+        }
         assert!(is_tunnel(r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe"));
         assert!(!is_tunnel(r"C:\x\notwarp-svc.exe"));
         assert!(!is_tunnel(r"C:\Users\x\AppData\Local\Temp\warp-svc.exe")); // fake VPN outside Program Files

@@ -100,11 +100,11 @@ fn publish(c: &Connection, tmp: &std::path::Path, dst: &std::path::Path) -> Resu
 
 /// Any account can create C:\ProgramData\NetStop before NetStop is installed (or after an uninstall),
 /// so the window run without install would read a planted database. Open it only when the folder
-/// exists and is a real folder owned by Administrators or SYSTEM, which only install produces.
+/// exists, is a real folder owned by Administrators or SYSTEM, and NetStop is installed.
 fn check_dir() -> rusqlite::Result<()> {
     let dir = data_dir();
     match crate::install::data_dir_trusted(&dir) {
-        Ok(true) => Ok(()), // false when missing: never one lookup for trust and another for existence
+        Ok(true) if crate::install::installed() => Ok(()), // false when missing: never one lookup for trust and another for existence
         _ => Err(rusqlite::Error::InvalidPath(dir)),
     }
 }

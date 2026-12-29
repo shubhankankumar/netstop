@@ -104,6 +104,13 @@ fn from_manifest(schema: &ferrisetw::schema::Schema) -> bool {
     matches!(schema.decoding_source(), ferrisetw::native::DecodingSource::DecodingSourceXMLFile)
 }
 
+/// True for an event that carries its own schema, which any process can send under these GUIDs. Checked
+/// before the schema lookup: ferrisetw caches every schema it decodes and never evicts, so forged events
+/// could grow a SYSTEM process by gigabytes, or take the cache slot of the real event.
+fn self_described(rec: &EventRecord) -> bool {
+    rec.extended_data().iter().any(|d| d.is_tlg())
+}
+
 /// Starts a real-time session named `name`. Events stream into `sink` on a background thread
 /// until the returned trace is dropped. Needs admin rights.
 pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
@@ -115,6 +122,9 @@ pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
         .any(0x30) // KERNEL_NETWORK_KEYWORD_IPV4 | _IPV6
         .add_callback(move |rec: &EventRecord, loc: &SchemaLocator| {
             let Some((dir, proto)) = classify(rec.event_id()) else { return };
+            if self_described(rec) {
+                return;
+            }
             let Ok(schema) = loc.event_schema(rec) else { return };
             if !from_manifest(&schema) {
                 return;
@@ -169,6 +179,9 @@ pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
             if rec.event_id() != 3008 {
                 return;
             }
+            if self_described(rec) {
+                return;
+            }
             let Ok(schema) = loc.event_schema(rec) else { return };
             if !from_manifest(&schema) {
                 return;
@@ -206,6 +219,9 @@ pub fn start(name: &str, sink: Sink) -> Result<UserTrace, String> {
         .add_callback(move |rec: &EventRecord, loc: &SchemaLocator| {
             if rec.event_id() != 1 {
                 return; // ProcessStart only
+            }
+            if self_described(rec) {
+                return;
             }
             let Ok(schema) = loc.event_schema(rec) else { return };
             if !from_manifest(&schema) {

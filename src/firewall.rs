@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::Win32::NetworkManagement::WindowsFirewall::{
-    INetFwPolicy2, INetFwRule, NET_FW_ACTION_BLOCK, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_OUT, NetFwPolicy2, NetFwRule,
+    INetFwPolicy2, INetFwRule, INetFwRules, NET_FW_ACTION_BLOCK, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_OUT, NetFwPolicy2, NetFwRule,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Ole::IEnumVARIANT;
@@ -45,8 +45,16 @@ fn with_policy<T>(f: impl FnOnce(&INetFwPolicy2) -> windows::core::Result<T>) ->
     }
 }
 
-/// Names of every NetStop rule currently in Windows Firewall.
+/// Names of the NetStop rules that are blocking right now. Windows itself names inbound rules after a
+/// program's own description, so a name alone proves nothing: count only enabled outbound blocks.
 pub fn rules() -> Result<HashSet<String>, String> {
+    named(|r| unsafe {
+        r.Direction().is_ok_and(|d| d == NET_FW_RULE_DIR_OUT) && r.Action().is_ok_and(|a| a == NET_FW_ACTION_BLOCK) && r.Enabled().is_ok_and(|e| e == VARIANT_TRUE)
+    })
+}
+
+/// Names of every rule with NetStop's prefix that passes `keep`.
+fn named(keep: impl Fn(&INetFwRule) -> bool) -> Result<HashSet<String>, String> {
     with_policy(|p| unsafe {
         let en: IEnumVARIANT = p.Rules()?._NewEnum()?.cast()?;
         let mut out = HashSet::new();
@@ -58,7 +66,7 @@ pub fn rules() -> Result<HashSet<String>, String> {
             }
             let Ok(rule) = IDispatch::try_from(&v[0]).and_then(|d| d.cast::<INetFwRule>()) else { continue };
             let name = rule.Name().map(|b| b.to_string()).unwrap_or_default();
-            if name.starts_with(PREFIX) {
+            if name.starts_with(PREFIX) && keep(&rule) {
                 out.insert(name);
             }
         }
@@ -73,14 +81,24 @@ pub fn is_blocked(rules: &HashSet<String>, app: &str) -> bool {
 
 /// Removes every NetStop rule (uninstall). Returns how many were removed.
 pub fn remove_all() -> Result<usize, String> {
-    let names = rules()?;
+    let names = named(|_| true)?;
     with_policy(|p| unsafe {
         let rules = p.Rules()?;
         for n in &names {
-            rules.Remove(&BSTR::from(n.as_str()))?;
+            remove(&rules, &BSTR::from(n.as_str()))?;
         }
         Ok(names.len())
     })
+}
+
+/// Remove deletes one match per call; loop in case of duplicates.
+unsafe fn remove(rules: &INetFwRules, name: &BSTR) -> windows::core::Result<()> {
+    unsafe {
+        while rules.Item(name).is_ok() {
+            rules.Remove(name)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn set_blocked(app: &str, block: bool) -> Result<(), String> {
@@ -92,9 +110,6 @@ pub fn set_blocked(app: &str, block: bool) -> Result<(), String> {
         for (name, path, svc) in rules_for(app) {
             let bname = BSTR::from(name.as_str());
             if block {
-                if rules.Item(&bname).is_ok() {
-                    continue;
-                }
                 let r: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
                 r.SetName(&bname)?;
                 r.SetDescription(&BSTR::from("Added by NetStop. Delete to allow this program again."))?;
@@ -106,12 +121,11 @@ pub fn set_blocked(app: &str, block: bool) -> Result<(), String> {
                 r.SetAction(NET_FW_ACTION_BLOCK)?;
                 r.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
                 r.SetEnabled(VARIANT_TRUE)?;
+                // A rule of that name may be disabled or not ours: replace it, once the new one is ready.
+                remove(&rules, &bname)?;
                 rules.Add(&r)?;
             } else {
-                // Remove deletes one match per call; loop in case of duplicates.
-                while rules.Item(&bname).is_ok() {
-                    rules.Remove(&bname)?;
-                }
+                remove(&rules, &bname)?;
             }
         }
         Ok(())

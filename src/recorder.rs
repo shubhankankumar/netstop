@@ -24,6 +24,8 @@ struct Seen {
     rows: HashMap<(i64, Arc<str>), HashSet<(Arc<str>, u16, u8)>>,
     /// The current hour and the estimated bytes of new rows written in it.
     hour: (i64, usize),
+    /// Programs whose name and label were already counted in that hour.
+    labeled: HashSet<Arc<str>>,
 }
 
 /// Held open with no sharing while the recorder runs. Lives in the admin-only data folder, with
@@ -155,21 +157,29 @@ fn cap(seen: &mut Seen, k: &mut Key, other: &Arc<str>, over: &Arc<str>) {
     }
     if seen.hour.0 != k.minute / 60 {
         seen.hour = (k.minute / 60, 0);
+        seen.labeled.clear();
     }
-    let cost = row_cost(&k.app, &k.host);
+    let mut cost = row_cost(&k.app, &k.host);
+    if !seen.labeled.contains(&k.app) {
+        cost += 4 * (k.app.len() + 832); // its row in `apps`: a label is up to 200 characters, so 800 bytes
+    }
     if seen.hour.1 + cost > MAX_BYTES_PER_HOUR {
         (k.app, k.host, k.port) = (over.clone(), other.clone(), 0);
         return;
     }
     seen.hour.1 += cost;
+    seen.labeled.insert(k.app.clone());
     rows.insert((k.host.clone(), k.port, k.proto));
 }
 
 /// Upper bound on the disk bytes one new traffic row takes: it is stored three times (table + two
 /// indexes), each copy holding both strings plus ~64 bytes of numbers and record overhead, and
-/// B-tree pages can be as little as half full. Checked against real SQLite in the tests.
+/// B-tree pages can be only a third full. Past ~1000 bytes SQLite also moves the rest of each copy
+/// to 4 KB overflow pages of its own. Checked against real SQLite in the tests.
 fn row_cost(app: &str, host: &str) -> usize {
-    2 * (3 * (app.len() + host.len()) + 64)
+    let len = app.len() + host.len();
+    let overflow = if len > 900 { 3 * 4096 * (len / 4092 + 1) } else { 0 };
+    3 * (3 * len + 64) + overflow
 }
 
 #[cfg(test)]
@@ -197,8 +207,8 @@ mod tests {
     #[test]
     fn row_cost_is_an_upper_bound_on_real_disk_use() {
         assert!(MAX_BYTES_PER_HOUR * 168 < 1 << 30, "a week of the budget must fit the 1 GiB cap");
-        // Short, typical and longest-possible rows, in random order like real traffic.
-        for (app_len, host_len) in [(8, 7), (60, 25), (260, 253)] {
+        // Short, typical and long rows (up to and past the overflow point), in random order like real traffic.
+        for (app_len, host_len) in [(8, 7), (60, 25), (260, 253), (640, 253), (744, 253), (985, 13), (5000, 253)] {
             let mut c = rusqlite::Connection::open_in_memory().unwrap();
             c.execute_batch(db::SCHEMA).unwrap();
             let pages = |c: &rusqlite::Connection| c.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0)).unwrap() as usize;
@@ -221,6 +231,37 @@ mod tests {
             }
             let used = (pages(&c) - start) * 4096;
             assert!(used <= cost, "rows of {app_len}+{host_len} chars: {used} bytes on disk, estimated {cost}");
+        }
+    }
+
+    #[test]
+    fn hourly_budget_covers_new_programs_and_their_labels() {
+        // Names in falling order fill pages worst; every row is a new program with the longest label.
+        let (other, over): (Arc<str>, Arc<str>) = (Arc::from(OTHER), Arc::from(OVER_BUDGET));
+        for (app_len, label_len) in [(30, 800), (60, 800), (150, 800), (190, 800), (210, 800), (260, 800), (500, 800), (500, 0), (770, 0), (887, 0)] {
+            let mut c = rusqlite::Connection::open_in_memory().unwrap();
+            c.execute_batch(db::SCHEMA).unwrap();
+            let pages = |c: &rusqlite::Connection| c.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0)).unwrap() as usize;
+            let (start, mut seen, mut n, mut cost) = (pages(&c), Seen::default(), 900, 0);
+            for minute in 0..60 {
+                let (mut batch, mut labels) = (HashMap::new(), Vec::new());
+                for _ in 0..10 {
+                    n -= 1;
+                    let app: Arc<str> = Arc::from(format!(r"C:\{n:06}{}", "a".repeat(app_len - 9)));
+                    let mut k = Key { minute, app: app.clone(), host: Arc::from("93.184.216.34"), port: 443, proto: 6 };
+                    if label_len > 0 {
+                        cap(&mut seen, &mut k, &other, &over);
+                        assert_eq!(k.app, app, "the test must stay under the budget");
+                        labels.push((app, "x".repeat(label_len)));
+                    } else {
+                        cost += row_cost(&k.app, &k.host);
+                    }
+                    batch.insert(k, (u64::MAX / 2, u64::MAX / 2));
+                }
+                db::flush(&mut c, &batch, &labels).unwrap();
+            }
+            let (used, cost) = ((pages(&c) - start) * 4096, cost + seen.hour.1);
+            assert!(used <= cost, "{app_len}-byte paths, {label_len}-byte labels: {used} bytes on disk, estimated {cost}");
         }
     }
 
